@@ -172,6 +172,44 @@ def prepare_boundary_capture(
     return num_sampled, num_rejected
 
 
+@triton.jit(do_not_specialize=["num_rows", "capacity"])
+def _assign_deferred_response_pages(
+    request_slots,
+    capture_tokens,
+    shared_pages,
+    destinations,
+    mamba_destinations,
+    num_rows,
+    capacity,
+    NUM_CAPTURES: tl.constexpr,
+    WIDTH: tl.constexpr,
+    MAMBA_GROUPS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.arange(0, TILE)
+    slot = tl.load(request_slots + row, row < num_rows, other=-1)
+    capture = capture_tokens + row * NUM_CAPTURES + _RESPONSE_CHECKPOINT_SLOT
+    depth = tl.load(capture, (row < num_rows) & (slot >= 0), other=0)
+    wants = depth > 0
+    index = tl.cumsum(wants.to(tl.int32), axis=0) - 1
+    assigned = wants & (index < capacity)
+    state_row = slot * NUM_CAPTURES + _RESPONSE_CHECKPOINT_SLOT
+    for group in tl.static_range(WIDTH):
+        block = tl.load(shared_pages + index * WIDTH + group, assigned, other=0)
+        tl.store(destinations + state_row * WIDTH + group, block, assigned)
+    for group in tl.static_range(len(MAMBA_GROUPS)):
+        block = tl.load(
+            shared_pages + index * WIDTH + MAMBA_GROUPS[group], assigned, other=0
+        )
+        tl.store(
+            mamba_destinations + state_row * len(MAMBA_GROUPS) + group, block, assigned
+        )
+    # The existing capture kernels skip nonpositive depths. Keep the sign for
+    # a negative receipt so the scheduler can detect a budget violation.
+    tl.store(capture, -depth, wants & ~assigned)
+    tl.store(capture, 0, (row < num_rows) & (slot < 0))
+
+
 @triton.jit
 def _copy_auxiliary_state_kernel(
     idx_mapping_ptr,
@@ -383,6 +421,8 @@ class BoundaryCheckpointState:
             raise ValueError("Boundary checkpoints require an attention cache pool")
         self.pool = self._storages[0]
         self.mamba_group_ids = mamba_groups
+        self._deferred_response_page_ids: tuple[tuple[int, ...], ...] | None = None
+        self._deferred_response_gpu: torch.Tensor | None = None
         self.mamba_blocks = torch.zeros(
             (self.max_reqs, NUM_BOUNDARY_CHECKPOINT_SLOTS, len(mamba_groups)),
             dtype=torch.int32,
@@ -684,6 +724,37 @@ class BoundaryCheckpointState:
                     module.set_recurrent_checkpoint_anchor(
                         slot, checkpoint.num_tokens - 1
                     )
+
+    def bind_deferred_response_pages(
+        self,
+        idx_mapping: torch.Tensor,
+        capture: torch.Tensor,
+        pages: tuple[tuple[int, ...], ...],
+    ) -> None:
+        rows = idx_mapping.numel()
+        if not rows:
+            return
+        if pages and pages != self._deferred_response_page_ids:
+            self._deferred_response_gpu = torch.tensor(
+                pages, dtype=torch.int32, device=self.device
+            )
+            self._deferred_response_page_ids = pages
+        # With zero capacity the page input is ignored by the kernel.
+        page_ids = self._deferred_response_gpu if pages else self.blocks
+        assert page_ids is not None
+        _assign_deferred_response_pages[(1,)](
+            idx_mapping,
+            capture[0],
+            page_ids,
+            self.blocks,
+            self.mamba_blocks,
+            rows,
+            len(pages),
+            NUM_CAPTURES=NUM_BOUNDARY_CHECKPOINT_SLOTS,
+            WIDTH=self.num_groups + 1,
+            MAMBA_GROUPS=tuple(self.mamba_group_ids),
+            TILE=triton.next_power_of_2(rows),
+        )
 
     def capture_mamba(
         self,

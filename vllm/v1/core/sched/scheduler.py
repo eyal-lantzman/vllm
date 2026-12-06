@@ -366,6 +366,26 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_fine_grained_prefix_cache
             ),
         )
+        if envs.VLLM_DEFER_RESPONSE_CHECKPOINTS:
+            # While the worker writes into the free-list prefix, no other batch,
+            # connector or cache reader may acquire or write those pages.
+            self.kv_cache_manager.defer_response_checkpoints = (
+                self.kv_cache_manager.boundary_checkpoints is not None
+                and self.connector is None
+                and self.ec_connector is None
+                and vllm_config.attention_config.hisparse_config is None
+                and vllm_config.use_v2_model_runner
+                and not self.scheduler_config.async_scheduling
+                and self.parallel_config.pipeline_parallel_size == 1
+                and self.parallel_config.data_parallel_size == 1
+                and self.parallel_config.decode_context_parallel_size == 1
+                and self.parallel_config.prefill_context_parallel_size == 1
+                and vllm_config.max_concurrent_batches == 1
+            )
+            logger.info(
+                "Deferred response checkpoint allocation: %s",
+                self.kv_cache_manager.defer_response_checkpoints,
+            )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -1179,6 +1199,9 @@ class Scheduler(SchedulerInterface):
                             request,
                             num_new_tokens,
                             num_lookahead_tokens=self.num_lookahead_tokens,
+                            reserved_blocks=self._response_checkpoint_headroom(
+                                num_scheduled_tokens, request
+                            ),
                         )
 
                         if new_blocks is not None:
@@ -1812,7 +1835,8 @@ class Scheduler(SchedulerInterface):
                     delay_cache_blocks=load_kv_async,
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
+                    reserved_blocks=reserved_blocks
+                    + self._response_checkpoint_headroom(num_scheduled_tokens, request),
                     has_scheduled_reqs=bool(self.running),
                 )
 
@@ -2158,8 +2182,18 @@ class Scheduler(SchedulerInterface):
             else:
                 compute_service_class = "decode"
 
+        response_pages = None
+        if self.kv_cache_manager.defer_response_checkpoints and num_scheduled_tokens:
+            receivers = sum(
+                self.requests[req_id].use_boundary_checkpoints
+                for req_id in num_scheduled_tokens
+            )
+            response_pages = self.kv_cache_manager.preview_response_checkpoint_pages(
+                receivers
+            )
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
+            deferred_response_pages=response_pages,
             boundary_logits_only=bool(
                 new_reqs_data
                 and new_reqs_data[0].boundary_checkpoint is not None
@@ -2847,11 +2881,38 @@ class Scheduler(SchedulerInterface):
         if num_invalid_spec_tokens:
             scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 
+    def _response_checkpoint_headroom(
+        self, scheduled: dict[str, int], request: Request
+    ) -> int:
+        if not self.kv_cache_manager.defer_response_checkpoints:
+            return 0
+        receivers = request.use_boundary_checkpoints + sum(
+            self.requests[req_id].use_boundary_checkpoints for req_id in scheduled
+        )
+        return receivers * self.kv_cache_manager.response_checkpoint_bundle_size
+
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        destinations = scheduler_output.deferred_response_pages
+        captures = model_runner_output.boundary_checkpoint_tokens
+        response_by_row: dict[int, tuple[int, ...]] = {}
+        claimed_response_blocks = []
+        if destinations is not None and captures is not None:
+            for row, (_, depth, _, _) in enumerate(captures):
+                if depth < 0 or depth > 0 and len(response_by_row) == len(destinations):
+                    raise RuntimeError("Worker exceeded its response checkpoint budget")
+                if depth > 0:
+                    response_by_row[row] = destinations[len(response_by_row)]
+            if response_by_row:
+                claimed_response_blocks = (
+                    self.kv_cache_manager.claim_response_checkpoint_pages(
+                        destinations[: len(response_by_row)]
+                    )
+                )
+
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -3139,7 +3200,14 @@ class Scheduler(SchedulerInterface):
                         self.connector.store_boundary_checkpoint(request, checkpoint)
                 if stopped and response_boundary:
                     checkpoint = self.kv_cache_manager.publish_boundary_checkpoint(
-                        request, response_boundary, kind="response"
+                        request,
+                        response_boundary,
+                        kind="response",
+                        response_blocks=(
+                            response_by_row[req_index]
+                            if destinations is not None
+                            else None
+                        ),
                     )
                     if checkpoint is not None and self.connector is not None:
                         self.connector.store_boundary_checkpoint(request, checkpoint)
@@ -3237,6 +3305,9 @@ class Scheduler(SchedulerInterface):
             # This is a rare case and unlikely to impact performance.
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.skipped_waiting.remove_requests(stopped_preempted_reqs)
+
+        if claimed_response_blocks:
+            self.kv_cache_manager.block_pool.free_blocks(claimed_response_blocks)
 
         error_req_ids = set(self.grammar_compile_error_reqs)
         self.grammar_compile_error_reqs.clear()

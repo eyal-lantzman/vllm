@@ -1820,6 +1820,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc: torch.Tensor | None = None,
         boundary_capture: torch.Tensor | None = None,
         logits_only: bool = False,
+        deferred_response_pages: tuple[tuple[int, ...], ...] | None = None,
     ) -> None:
         # Update the number of computed tokens.
         if self.is_last_pp_rank:
@@ -1841,6 +1842,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.boundary_checkpoint_state if boundary_capture is not None else None,
             boundary_capture,
         )
+
+        if deferred_response_pages is not None and boundary_capture is not None:
+            assert self.boundary_checkpoint_state is not None
+            self.boundary_checkpoint_state.bind_deferred_response_pages(
+                idx_mapping,
+                boundary_capture,
+                deferred_response_pages,
+            )
 
         # Full-checkpoint kernels retain every speculative state, so capture
         # selects an accepted column before postprocessing compacts it. Recovery
@@ -2297,6 +2306,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         finished_req_ids = scheduler_output.finished_req_ids
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
+            deferred_response_pages=scheduler_output.deferred_response_pages,
             attn_metadata=attn_metadata,
             slot_mappings_by_layer=slot_mappings_by_layer,
             hidden_states=hidden_states,
@@ -2346,6 +2356,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         boundary_logits_only = self.execute_model_state.boundary_logits_only
         boundary_aux_block_id = self.execute_model_state.boundary_aux_block_id
+        deferred_response_pages = self.execute_model_state.deferred_response_pages
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2473,6 +2484,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             None if boundary_logits_only else input_batch.query_start_loc,
             boundary_capture,
             logits_only=boundary_logits_only,
+            deferred_response_pages=deferred_response_pages,
         )
         if boundary_state is not None:
             assert boundary_capture is not None
@@ -2750,6 +2762,7 @@ class ExecuteModelState(NamedTuple):
     num_spec_tokens_to_schedule: int
     boundary_logits_only: bool = False
     boundary_aux_block_id: int = 0
+    deferred_response_pages: tuple[tuple[int, ...], ...] | None = None
 
 
 class BatchReqState(NamedTuple):

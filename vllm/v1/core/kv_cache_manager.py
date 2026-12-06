@@ -281,6 +281,7 @@ class KVCacheManager:
         self._external_admission_slots: int | None = None
         self._external_admission_reserved_blocks = 0
         self._external_admission_has_scheduled_reqs = False
+        self.defer_response_checkpoints = False
         self._boundary_allocations: dict[str, list[KVCacheBlock]] = {}
         self._boundary_readers: dict[str, BoundaryCheckpoint] = {}
         self._boundary_restore_lookahead = max(
@@ -650,6 +651,8 @@ class KVCacheManager:
             required_blocks = (
                 num_blocks_to_allocate + watermark_blocks + boundary_blocks
             )
+            if self.defer_response_checkpoints and request.use_boundary_checkpoints:
+                required_blocks += self.response_checkpoint_bundle_size
             if required_blocks > self.block_pool.get_num_free_blocks() - import_reserve:
                 return None
 
@@ -739,7 +742,7 @@ class KVCacheManager:
             request.request_id not in self._boundary_allocations
         ):
             width = self.num_kv_cache_groups + 1
-            slots = boundary_checkpoint_slots(request)
+            slots = self._boundary_capture_slots(request)
             allocation = self.block_pool.get_new_blocks(len(slots) * width)
             self._boundary_allocations[request.request_id] = allocation
             by_slot = {
@@ -808,7 +811,12 @@ class KVCacheManager:
         return blocks
 
     def publish_boundary_checkpoint(
-        self, request: Request, num_tokens: int, *, kind: BoundaryCheckpointKind
+        self,
+        request: Request,
+        num_tokens: int,
+        *,
+        kind: BoundaryCheckpointKind,
+        response_blocks: tuple[int, ...] | None = None,
     ) -> BoundaryCheckpoint | None:
         """Publish a validated endpoint after all workers completed their copies."""
         cache = self.boundary_checkpoints
@@ -842,7 +850,12 @@ class KVCacheManager:
             slot = PREFILL_TAIL_CHECKPOINT_SLOT
         else:
             return None
-        if slot >= len(allocation):
+        if response_blocks is not None:
+            assert kind == "response"
+            destination = response_blocks
+        elif slot < len(allocation):
+            destination = allocation[slot]
+        else:
             return None
         grouped_blocks = []
         for group_id, manager in enumerate(self.coordinator.single_type_managers):
@@ -870,13 +883,13 @@ class KVCacheManager:
                 if len(tail) != count - 1 - skipped or 0 in tail:
                     return None
                 blocks = [0] * skipped + tail
-            blocks.append(allocation[slot][group_id])
+            blocks.append(destination[group_id])
             grouped_blocks.append(tuple(blocks))
         checkpoint = BoundaryCheckpoint(
             cache.next_id(),
             num_tokens,
             tuple(grouped_blocks),
-            (allocation[slot][-1],),
+            (destination[-1],),
             draft_prefix_len=max(num_tokens - 1, 0) if self.use_eagle else num_tokens,
             kind=kind,
         )
@@ -1271,10 +1284,37 @@ class KVCacheManager:
             needed += len(self._boundary_replay_managers(prefix))
         return needed
 
+    @property
+    def response_checkpoint_bundle_size(self) -> int:
+        return self.num_kv_cache_groups + 1
+
+    def preview_response_checkpoint_pages(
+        self, receivers: int
+    ) -> tuple[tuple[int, ...], ...]:
+        width = self.response_checkpoint_bundle_size
+        blocks = self.block_pool.preview_free_block_ids(receivers * width)
+        return tuple(blocks[i : i + width] for i in range(0, len(blocks), width))
+
+    def claim_response_checkpoint_pages(
+        self, pages: tuple[tuple[int, ...], ...]
+    ) -> list[KVCacheBlock]:
+        blocks = tuple(itertools.chain.from_iterable(pages))
+        # Claim the exact pages written, even if abort processing changed their
+        # queue positions. This retires the old hashes before the next lookup.
+        return self.block_pool.claim_free_blocks(blocks)
+
+    def _boundary_capture_slots(self, request: Request) -> tuple[int, ...]:
+        slots = boundary_checkpoint_slots(request)
+        if self.defer_response_checkpoints:
+            return tuple(slot for slot in slots if slot != RESPONSE_CHECKPOINT_SLOT)
+        return slots
+
     def _boundary_capture_blocks(self, request: Request) -> int:
         if request.request_id in self._boundary_allocations:
             return 0
-        return len(boundary_checkpoint_slots(request)) * (self.num_kv_cache_groups + 1)
+        return len(self._boundary_capture_slots(request)) * (
+            self.num_kv_cache_groups + 1
+        )
 
     def _boundary_replay_managers(self, prefix: int) -> list[SingleTypeKVCacheManager]:
         return [
