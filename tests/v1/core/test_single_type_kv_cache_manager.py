@@ -32,6 +32,37 @@ from vllm.v1.kv_cache_interface import (
 pytestmark = pytest.mark.cpu_test
 
 
+def test_deferred_capture_claims_written_pages_after_cancellation():
+    pool = BlockPool(num_gpu_blocks=20, enable_caching=True, hash_block_size=4)
+    cancelled, *cached = pool.get_new_blocks(4)
+    keys = [BlockHash(f"prefix-{i}".encode()) for i in range(len(cached))]
+    for block, key in zip(cached, keys):
+        block_hash = make_block_hash_with_group_id(key, 0)
+        block.set_block_hash(block_hash, 4)
+        pool.cached_block_hash_to_block.insert(block_hash, block)
+    pool.free_blocks(cached)
+    offered = pool.preview_free_block_ids(pool.get_num_free_blocks())
+    written = tuple(block.block_id for block in cached[:2])
+    assert offered[-3:-1] == written
+    assert [pool.get_cached_block(key, [0]) for key in keys] == [[b] for b in cached]
+
+    # An abort frees an uncached block ahead of the already copied destinations.
+    pool.free_blocks([cancelled])
+    assert pool.preview_free_block_ids(1) == (cancelled.block_id,)
+    claimed = pool.claim_free_blocks(written)
+    assert claimed == cached[:2]
+    assert all(block.ref_cnt == 1 for block in claimed)
+    assert pool.preview_free_block_ids(1) == (cancelled.block_id,)
+    assert pool.get_cached_block(keys[0], [0]) is None
+    assert pool.get_cached_block(keys[1], [0]) is None
+    assert pool.get_cached_block(keys[2], [0]) == cached[2:]
+    with pytest.raises(RuntimeError, match="no longer free"):
+        pool.claim_free_blocks((cancelled.block_id, claimed[0].block_id))
+    assert pool.preview_free_block_ids(1) == (cancelled.block_id,)
+    pool.free_blocks(claimed)
+    assert pool.get_num_free_blocks() == 19
+
+
 def test_circular_state_stays_private_until_request_release():
     spec = CircularBufferSpec(
         block_size=1,
@@ -887,3 +918,96 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
             f"but allocator pulled {len(new_blocks)}"
         )
         total_computed = num_tokens
+
+
+def test_deferred_response_headroom_denies_overbooking():
+    from types import SimpleNamespace
+
+    from tests.v1.core.test_boundary_admission import manager, request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    init_none_hash(sha256)
+    cache = manager()
+    client = request("new")
+    client.use_boundary_checkpoints = True
+    initial_free = cache.block_pool.get_num_free_blocks()
+    assert cache.allocate_slots(client, 1) is not None
+    stock_cost = initial_free - cache.block_pool.get_num_free_blocks()
+    cache.free(client)
+    assert initial_free == cache.block_pool.get_num_free_blocks()
+
+    cache.defer_response_checkpoints = True
+    peers = [request(f"peer-{i}", salt=f"peer-{i}") for i in range(8)]
+    for peer in peers:
+        peer.use_boundary_checkpoints = True
+    scheduler = SimpleNamespace(
+        kv_cache_manager=cache, requests={peer.request_id: peer for peer in peers}
+    )
+    headroom = Scheduler._response_checkpoint_headroom(
+        scheduler, {peer.request_id: 1 for peer in peers}, client
+    )
+    assert headroom == 45
+    width = cache.response_checkpoint_bundle_size
+    assert width == 5
+    free_after_pressure = stock_cost - width + headroom - 1
+    pressure = cache.block_pool.get_new_blocks(initial_free - free_after_pressure)
+    assert cache.allocate_slots(client, 1, reserved_blocks=headroom) is None
+    assert cache.block_pool.get_num_free_blocks() == free_after_pressure
+    cache.block_pool.free_blocks(pressure[:1])
+    assert cache.allocate_slots(client, 1, reserved_blocks=headroom) is not None
+    assert cache.block_pool.get_num_free_blocks() == headroom
+    destinations = cache.preview_response_checkpoint_pages(9)
+    assert len(destinations) == 9
+    assert cache.block_pool.get_num_free_blocks() == headroom
+    claimed = cache.claim_response_checkpoint_pages(destinations)
+    assert len(claimed) == 45
+    assert cache.block_pool.get_num_free_blocks() == 0
+    cache.block_pool.free_blocks(claimed)
+    cache.free(client)
+    cache.block_pool.free_blocks(pressure[1:])
+    assert cache.block_pool.get_num_free_blocks() == initial_free
+
+
+def test_deferred_response_headroom_charges_free_prefix_hits():
+    from tests.v1.core.test_prefix_caching import (
+        make_kv_cache_config,
+        make_kv_cache_manager,
+        make_request,
+    )
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    cache = make_kv_cache_manager(
+        make_kv_cache_config(block_size=4, num_blocks=16),
+        max_model_len=32,
+        max_in_flight_tokens=32,
+        enable_caching=True,
+        hash_block_size=4,
+    )
+    producer = make_request("producer", list(range(9)), 4, sha256)
+    assert cache.allocate_slots(producer, 8) is not None
+    cache.free(producer)
+
+    consumer = make_request("consumer", list(range(8)) + [21], 4, sha256)
+    pressure = cache.block_pool.get_new_blocks(11)
+    computed, length, *_ = cache.get_computed_blocks(consumer)
+    assert length == 8
+    assert all(block.ref_cnt == 0 for block in computed.blocks[0])
+    # The incoming token needs one new page, the two prefix hits need pins,
+    # and the response has a two-page budget. Four free pages are insufficient.
+    assert cache.block_pool.get_num_free_blocks() == 4
+    assert (
+        cache.allocate_slots(consumer, 1, length, computed, reserved_blocks=2) is None
+    )
+    cache.block_pool.free_blocks(pressure[:1])
+    assert (
+        cache.allocate_slots(consumer, 1, length, computed, reserved_blocks=2)
+        is not None
+    )
+    assert cache.block_pool.get_num_free_blocks() == 2
+    assert all(block.ref_cnt == 1 for block in computed.blocks[0])
+    cache.free(consumer)
+    cache.block_pool.free_blocks(pressure[1:])

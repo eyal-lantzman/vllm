@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections.abc import Callable, Iterable, Sequence
-from itertools import groupby
+from itertools import groupby, islice
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_events import (
@@ -863,6 +863,18 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
+    def preview_free_block_ids(self, count: int) -> tuple[int, ...]:
+        """Return a free-list prefix without retiring its cache entries."""
+        if not 0 <= count <= self.get_num_free_blocks():
+            raise ValueError(f"Cannot preview {count} free blocks from the pool")
+        block_ids = tuple(
+            block.block_id
+            for block in islice(self.free_block_queue.iter_blocks_after(None), count)
+        )
+        if any(block_id in self._reuse_watchers for block_id in block_ids):
+            raise RuntimeError("Deferred capture cannot write into watched KV blocks")
+        return block_ids
+
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
@@ -877,26 +889,45 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        blocks = self.free_block_queue.popleft_n(num_blocks)
+        self._mark_allocated(blocks)
+        return blocks
 
+    def claim_free_blocks(self, block_ids: tuple[int, ...]) -> list[KVCacheBlock]:
+        """Acquire exact destinations after a synchronous worker has copied them."""
+        blocks = [self.blocks[block_id] for block_id in block_ids]
+        if len(set(block_ids)) != len(block_ids) or any(
+            block.ref_cnt != 0
+            or block.prev_free_block is None
+            or block.next_free_block is None
+            or block.block_id in self._reuse_watchers
+            for block in blocks
+        ):
+            raise RuntimeError("A deferred response destination is no longer free")
+        # Cancelling other requests can prepend pages after the worker launches.
+        for block in blocks:
+            self.free_block_queue.remove(block)
+        self._mark_allocated(blocks)
+        return blocks
+
+    def _mark_allocated(self, blocks: list[KVCacheBlock]) -> None:
         if self._reuse_watchers:
-            self._notify_reuse(ret)
+            self._notify_reuse(blocks)
 
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
-            for block in ret:
+            for block in blocks:
                 self._maybe_evict_cached_block(block)
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         else:
-            for block in ret:
+            for block in blocks:
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
-        return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
